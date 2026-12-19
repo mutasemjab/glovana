@@ -7,7 +7,7 @@ use App\Models\Product;
 use App\Models\User;
 use App\Traits\Responses;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Validator;
 
 
@@ -70,51 +70,58 @@ class CartController extends Controller
             'quantity'   => 'required|integer', // can be negative
         ]);
 
-        $product = Product::find($request->product_id);
-        
-        // Use price_after_discount if available, otherwise use regular price
-        $price = $product->price_after_discount ?? $product->price;
-        
-        $userId = $request->user()->id;
+        return DB::transaction(function () use ($request) {
+            $userId = $request->user()->id;
+            User::whereKey($userId)->lockForUpdate()->firstOrFail();
+            $product = Product::lockForUpdate()->findOrFail($request->product_id);
 
-        // Find existing cart item
-        $cart = Cart::where('user_id', $userId)
-                    ->where('product_id', $request->product_id)
-                    ->where('status', 1)
-                    ->first();
+            // Use price_after_discount if available, otherwise use regular price
+            $price = $product->price_after_discount ?? $product->price;
 
-        // If cart exists → update by adding the quantity (can be negative)
-        if ($cart) {
-            $cart->quantity += $request->quantity;
+            // Find existing cart item
+            $cart = Cart::where('user_id', $userId)
+                        ->where('product_id', $request->product_id)
+                        ->where('status', 1)
+                        ->first();
 
-            // If quantity becomes 0 or below → delete item
-            if ($cart->quantity <= 0) {
-                $cart->delete();
-                return $this->success_response('Item removed from cart', null);
+            $desired = ($cart->quantity ?? 0) + (int) $request->quantity;
+            if ($request->quantity > 0 && !Product::whereKey($product->id)->inStock($desired)->exists()) {
+                return $this->error_response('Requested quantity is unavailable', []);
             }
 
-            $cart->total_price_product = $cart->price * $cart->quantity;
-            $cart->save();
+            // If cart exists → update by adding the quantity (can be negative)
+            if ($cart) {
+                $cart->quantity += $request->quantity;
 
-            return $this->success_response('Cart updated successfully', $cart);
-        }
+                // If quantity becomes 0 or below → delete item
+                if ($cart->quantity <= 0) {
+                    $cart->delete();
+                    return $this->success_response('Item removed from cart', null);
+                }
 
-        // If cart does NOT exist and quantity <= 0 → nothing to add
-        if ($request->quantity <= 0) {
-            return $this->error_response('Quantity must be greater than 0 to add to cart', null);
-        }
+                $cart->total_price_product = $cart->price * $cart->quantity;
+                $cart->save();
 
-        // Create new cart item
-        $cart = Cart::create([
-            'product_id' => $product->id,
-            'user_id' => $userId,
-            'quantity' => $request->quantity,
-            'price' => $price,
-            'total_price_product' => $price * $request->quantity,
-            'status' => 1
-        ]);
+                return $this->success_response('Cart updated successfully', $cart);
+            }
 
-        return $this->success_response('Product added to cart', $cart);
+            // If cart does NOT exist and quantity <= 0 → nothing to add
+            if ($request->quantity <= 0) {
+                return $this->error_response('Quantity must be greater than 0 to add to cart', null);
+            }
+
+            // Create new cart item
+            $cart = Cart::create([
+                'product_id' => $product->id,
+                'user_id' => $userId,
+                'quantity' => $request->quantity,
+                'price' => $price,
+                'total_price_product' => $price * $request->quantity,
+                'status' => 1
+            ]);
+
+            return $this->success_response('Product added to cart', $cart);
+        });
     }
 
     public function delete($id)

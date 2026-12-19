@@ -17,7 +17,7 @@ class ProductController extends Controller
        public function searchProduct(Request $request)
     {
         try {
-            $query = Product::query();
+            $query = Product::inStock();
 
             // Debug: Log the search term
             \Log::info('Search term: ' . $request->search);
@@ -57,8 +57,7 @@ class ProductController extends Controller
 
             // If no search term, return all products
             if (!$request->has('search') || empty($request->search)) {
-                $allProducts = Product::with('images','ratings')->get();
-                return $this->success_response('All products retrieved successfully', $allProducts);
+                return $this->success_response('All products retrieved successfully', $products);
             }
 
             return $this->success_response('Products retrieved successfully', $products);
@@ -72,10 +71,10 @@ class ProductController extends Controller
     public function productDetails($id)
     {
         // Get the product with relations
-        $product = Product::with(['images', 'ratings'])->findOrFail($id);
+        $product = Product::inStock()->with(['images', 'ratings'])->findOrFail($id);
 
         // Get similar products (same category, excluding current product)
-        $similarProducts = Product::with('images')
+        $similarProducts = Product::inStock()->with('images')
             ->where('category_id', $product->category_id)
             ->where('id', '!=', $product->id)
             ->limit(10)

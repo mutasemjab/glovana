@@ -16,6 +16,33 @@ class Product extends Model
 
     protected $appends = ['name', 'description', 'specification','is_favourite','avg_rating', 'total_ratings'];
 
+    /**
+     * Signed warehouse movements less units promised to orders. Delivery
+     * replaces the reservation with an outbound voucher in one transaction.
+     */
+    public static function availableQuantities()
+    {
+        $movements = DB::table('voucher_products as vp')
+            ->join('note_vouchers as v', 'v.id', '=', 'vp.note_voucher_id')
+            ->selectRaw('vp.product_id, CASE WHEN v.type = 1 THEN vp.quantity ELSE -CAST(vp.quantity AS SIGNED) END AS units')
+            ->whereIn('v.type', [1, 2]);
+        $reservations = DB::table('order_products as op')
+            ->join('orders as o', 'o.id', '=', 'op.order_id')
+            ->whereNotIn('o.order_status', [5, 6])
+            ->whereNotExists(fn ($q) => $q->selectRaw('1')->from('note_vouchers as issued')
+                ->whereColumn('issued.order_id', 'o.id')->where('issued.type', 2))
+            ->selectRaw('op.product_id, -1 * CAST(op.quantity AS SIGNED) AS units');
+
+        return DB::query()->fromSub($movements->unionAll($reservations), 'inventory')
+            ->selectRaw('product_id, SUM(units) AS total_quantity')->groupBy('product_id');
+    }
+
+    public function scopeInStock($query, int $quantity = 1)
+    {
+        return $query->whereIn('products.id', static::availableQuantities()
+            ->select('product_id')->havingRaw('SUM(units) >= ?', [$quantity]));
+    }
+
     public function ratings()
     {
         return $this->hasMany(ProductRating::class);

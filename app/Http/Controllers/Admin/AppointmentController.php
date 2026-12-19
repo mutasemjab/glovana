@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Admin;
 use App\Http\Controllers\Controller;
 
 use App\Models\Appointment;
+use App\Services\AppointmentWallet;
 use App\Models\User;
 use App\Models\Setting;
 use App\Models\ProviderType;
@@ -152,47 +153,66 @@ class AppointmentController extends Controller
     {
         try {
             $request->validate([
-                'appointment_status' => 'required|integer|in:1,2,3,4,5',
+                'appointment_status' => 'required|integer|in:1,2,3,4,5,6,7',
                 'payment_status' => 'required|integer|in:1,2',
                 'date' => 'required|date',
                 'note' => 'nullable|string|max:500'
             ]);
 
-            $appointment = Appointment::with(['user', 'providerType.provider'])->findOrFail($id);
-            $oldStatus = $appointment->appointment_status;
-            $oldPaymentStatus = $appointment->payment_status;
-            $oldDate = optional($appointment->date)->format('Y-m-d H:i:s');
-            $oldNote = $appointment->note;
-            $newNote = $request->note !== '' ? $request->note : null;
-            $statusChanged = (int) $oldStatus !== (int) $request->appointment_status;
-            $paymentStatusChanged = (int) $oldPaymentStatus !== (int) $request->payment_status;
-            $dateChanged = $oldDate !== date('Y-m-d H:i:s', strtotime($request->date));
-            $noteChanged = ($oldNote ?? null) !== $newNote;
-
             DB::beginTransaction();
-
             try {
+                $appointment = Appointment::with(['user', 'providerType.provider'])->lockForUpdate()->findOrFail($id);
+                $oldStatus = $appointment->appointment_status;
+                $oldPaymentStatus = $appointment->payment_status;
+                $oldDate = optional($appointment->date)->format('Y-m-d H:i:s');
+                $oldNote = $appointment->note;
+                $newNote = $request->note !== '' ? $request->note : null;
+                $statusChanged = (int) $oldStatus !== (int) $request->appointment_status;
+                $paymentStatusChanged = (int) $oldPaymentStatus !== (int) $request->payment_status;
+                $dateChanged = $oldDate !== date('Y-m-d H:i:s', strtotime($request->date));
+                $noteChanged = ($oldNote ?? null) !== $newNote;
+
                 // Update appointment
                 $appointment->update([
                     'appointment_status' => $request->appointment_status,
-                    'payment_status' => $request->payment_status,
+                    'payment_status' => $appointment->payment_type === 'wallet' ? $oldPaymentStatus : $request->payment_status,
                     'date' => $request->date,
                     'note' => $newNote
                 ]);
 
-                // Handle payment status change to paid
-                if ($oldPaymentStatus == 2 && $request->payment_status == 1) {
-                    $this->processPayment($appointment);
-                }
+                if ($appointment->payment_type === 'wallet') {
+                    $wallet = app(AppointmentWallet::class);
+                    if ((int) $request->appointment_status === 5) {
+                        if ((int) $oldStatus !== 5) {
+                            $wallet->refund($appointment);
+                        }
+                    } elseif ((int) $request->appointment_status === 4) {
+                        if ($statusChanged || $paymentStatusChanged) {
+                            $wallet->complete($appointment);
+                        }
+                    } elseif ($paymentStatusChanged) {
+                        if ((int) $request->payment_status === 1) {
+                            $wallet->collect($appointment);
+                        } else {
+                            $wallet->refund($appointment);
+                        }
+                    }
+                    $paymentStatusChanged = (int) $oldPaymentStatus !== (int) $appointment->payment_status;
+                } else {
+                    // Handle payment status change to paid
+                    if ($oldPaymentStatus == 2 && $request->payment_status == 1) {
+                        $this->processPayment($appointment);
+                    }
 
-                // Handle completion (status = 4) - transfer pending amounts
-                if ($request->appointment_status == 4 && $oldStatus != 4) {
-                    $this->processCompletionPayments($appointment);
-                }
+                    // Handle completion (status = 4) - transfer pending amounts
+                    if ($request->appointment_status == 4 && $oldStatus != 4) {
+                        $this->processCompletionPayments($appointment);
+                    }
 
-                // Handle cancellation refund
-                if ($request->appointment_status == 5 && $oldStatus != 5) {
-                    $this->processCancellation($appointment);
+                    // Handle cancellation refund
+                    if ($request->appointment_status == 5 && $oldStatus != 5) {
+                        $this->processCancellation($appointment);
+                    }
                 }
 
                 DB::commit();
@@ -239,9 +259,6 @@ class AppointmentController extends Controller
                 $this->processVisaPayment($appointment, $provider, $commissionAmount, $providerAmount);
                 break;
                 
-            case 'wallet':
-                $this->processWalletPayment($appointment, $provider, $commissionAmount, $providerAmount);
-                break;
         }
     }
 
@@ -291,42 +308,6 @@ class AppointmentController extends Controller
             'amount' => $commissionAmount,
             'type_of_transaction' => 1, // add
             'note' => "Commission from visa appointment #{$appointment->number} (Pending)"
-        ]);
-    }
-
-    /**
-     * Process wallet payment
-     */
-    private function processWalletPayment($appointment, $provider, $commissionAmount, $providerAmount)
-    {
-        $user = $appointment->user;
-        
-        // Deduct total from user wallet
-        $user->decrement('balance', $appointment->total_prices);
-        
-        WalletTransaction::create([
-            'user_id' => $user->id,
-            'amount' => $appointment->total_prices,
-            'type_of_transaction' => 2, // withdrawal
-            'note' => "Payment for appointment #{$appointment->number}"
-        ]);
-
-        // Add provider amount to provider wallet
-        $provider->increment('balance', $providerAmount);
-        
-        WalletTransaction::create([
-            'provider_id' => $provider->id,
-            'amount' => $providerAmount,
-            'type_of_transaction' => 1, // add
-            'note' => "Payment from wallet appointment #{$appointment->number}"
-        ]);
-
-        // Add commission to admin wallet
-        WalletTransaction::create([
-            'admin_id' => 1, // Assuming admin ID is 1
-            'amount' => $commissionAmount,
-            'type_of_transaction' => 1, // add
-            'note' => "Commission from wallet appointment #{$appointment->number}"
         ]);
     }
 
@@ -402,9 +383,6 @@ class AppointmentController extends Controller
                 ]);
                 break;
                 
-            case 'wallet':
-                // Already handled in main refund
-                break;
         }
     }
 
@@ -463,6 +441,12 @@ class AppointmentController extends Controller
         $commission = $this->getAdminCommission();
         $commissionAmount = ($appointment->total_prices * $commission) / 100;
         $providerAmount = $appointment->total_prices - $commissionAmount;
+        if ($appointment->wallet_provider_credit !== null) {
+            $providerAmount = (float) $appointment->wallet_provider_credit;
+            $commissionAmount = round($appointment->total_prices - $providerAmount, 2);
+            $commission = $appointment->total_prices > 0
+                ? round($commissionAmount * 100 / $appointment->total_prices, 2) : 0;
+        }
 
         return [
             'commission_percentage' => $commission,
@@ -519,7 +503,9 @@ class AppointmentController extends Controller
             2 => 'Accepted',
             3 => 'On The Way', 
             4 => 'Delivered',
-            5 => 'Canceled'
+            5 => 'Canceled',
+            6 => __('messages.working'),
+            7 => __('messages.arrived')
         ];
 
         return $labels[$status] ?? 'Unknown';

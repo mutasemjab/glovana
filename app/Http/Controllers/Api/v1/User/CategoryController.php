@@ -42,7 +42,7 @@ class CategoryController extends Controller
                      });
                  }
 
-                 $query->with(['images', 'ratings'])->orderByDesc('created_at');
+                 $query->inStock()->with(['images', 'ratings'])->orderByDesc('created_at');
              }
          ])->where('id',$id)->get();
          

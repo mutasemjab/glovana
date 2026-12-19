@@ -28,16 +28,7 @@ use Mcamara\LaravelLocalization\Facades\LaravelLocalization;
 |
 */
 
-Route::get('/migrate-refresh', function () {
-    // Run the migration command
-    Artisan::call('migrate:fresh --seed');
-
-    // Get the output of the command
-    $output = Artisan::output();
-
-    // Return a response with the output
-    return response()->json(['message' => 'Migration and seeding completed successfully', 'output' => $output]);
-});
+// Database maintenance must run through the authenticated server CLI.
 
 
 Route::group(['prefix' => LaravelLocalization::setLocale(), 'middleware' => ['localeSessionRedirect', 'localizationRedirect', 'localeViewPath']], function () {

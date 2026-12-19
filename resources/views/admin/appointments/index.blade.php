@@ -121,6 +121,8 @@
                                     <option value="3" {{ request('appointment_status') == '3' ? 'selected' : '' }}>{{ __('messages.on_the_way') }}</option>
                                     <option value="4" {{ request('appointment_status') == '4' ? 'selected' : '' }}>{{ __('messages.delivered') }}</option>
                                     <option value="5" {{ request('appointment_status') == '5' ? 'selected' : '' }}>{{ __('messages.canceled') }}</option>
+                                    <option value="6" {{ request('appointment_status') == '6' ? 'selected' : '' }}>{{ __('messages.working') }}</option>
+                                    <option value="7" {{ request('appointment_status') == '7' ? 'selected' : '' }}>{{ __('messages.arrived') }}</option>
                                 </select>
                             </div>
                             <div class="col-md-3">
@@ -249,7 +251,7 @@
                                                 @else
                                                     <div class="small text-muted">
                                                         {{ __('messages.hourly_booking') }}<br>
-                                                        <strong>{{ __('messages.rate') }}:</strong> {{ number_format($appointment->providerType->price_per_hour, 2) }} {{ __('messages.jd') }}/{{ __('messages.hour') }}
+                                                        <strong>{{ __('messages.hours') }}:</strong> {{ $appointment->number_of_hours ?? '—' }}
                                                     </div>
                                                 @endif
                                             </td>

@@ -49,9 +49,10 @@ class OrderController extends Controller
 
         try {
 
-            $user = auth()->user();
+            $user = User::lockForUpdate()->findOrFail($request->user()->id);
 
             if (empty($user->phone)) {
+                DB::rollBack();
                 return $this->error_response(
                     'Phone number required',
                     [
@@ -60,10 +61,22 @@ class OrderController extends Controller
                 );
             }
 
-            $cartItems = Cart::where('user_id', $user->id)->where('status', 1)->get();
+            $cartItems = Cart::where('user_id', $user->id)->where('status', 1)->orderBy('product_id')->lockForUpdate()->get();
 
             if ($cartItems->isEmpty()) {
+                DB::rollBack();
                 return $this->error_response('Cart is empty', []);
+            }
+
+            // Acquire product locks before the first snapshot read so competing
+            // checkouts see reservations committed by the previous buyer.
+            $products = Product::whereKey($cartItems->pluck('product_id')->all())
+                ->orderBy('id')->lockForUpdate()->get()->keyBy('id');
+            foreach ($cartItems->groupBy('product_id') as $id => $items) {
+                if (!Product::whereKey($id)->inStock($items->sum('quantity'))->exists()) {
+                    DB::rollBack();
+                    return $this->error_response('Requested quantity is unavailable', ['product_id' => $id]);
+                }
             }
 
             $deliveryAddress = \App\Models\UserAddress::find($request->address_id);
@@ -75,7 +88,7 @@ class OrderController extends Controller
             $orderProducts = [];
 
             foreach ($cartItems as $item) {
-                $product = Product::find($item->product_id);
+                $product = $products->get($item->product_id);
 
                 $basePrice = $product->price_after_discount ?? $product->price;
                 $discountValue = $product->price - $basePrice;
@@ -181,7 +194,7 @@ class OrderController extends Controller
                 $couponService->markAsUsed($couponId, $user->id);
             }
 
-            Cart::where('user_id', $user->id)->where('status', 1)->update(['status' => 2]);
+            Cart::whereKey($cartItems->modelKeys())->update(['status' => 2]);
 
             DB::commit();
 

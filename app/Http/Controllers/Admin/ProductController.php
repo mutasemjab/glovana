@@ -14,9 +14,7 @@ class ProductController extends Controller
     public function index(Request $request)
     {
         // First, get the total quantities for each product
-        $quantitySubquery = DB::table('voucher_products')
-            ->select('product_id', DB::raw('COALESCE(SUM(quantity), 0) as total_quantity'))
-            ->groupBy('product_id');
+        $quantitySubquery = \App\Models\Product::availableQuantities();
 
         // Main query
         $query = DB::table('products')
@@ -83,7 +81,7 @@ class ProductController extends Controller
             if ($request->quantity_status == 'out_of_stock') {
                 $query->where(function($q) {
                     $q->whereNull('quantities.total_quantity')
-                    ->orWhere('quantities.total_quantity', '=', 0);
+                    ->orWhere('quantities.total_quantity', '<=', 0);
                 });
             } elseif ($request->quantity_status == 'low_stock') {
                 $query->where('quantities.total_quantity', '>', 0)

@@ -7,7 +7,6 @@ use App\Models\Appointment;
 use App\Services\NotificationService;
 use Carbon\Carbon;
 use Illuminate\Support\Facades\Log;
-use Illuminate\Support\Facades\Cache;
 
 class SendAppointmentReminders extends Command
 {
@@ -23,7 +22,7 @@ class SendAppointmentReminders extends Command
      *
      * @var string
      */
-    protected $description = 'Send reminder notifications to users and providers 2 hours before appointments';
+    protected $description = 'Send reminder notifications to users and providers 30 minutes before appointments';
 
     /**
      * Execute the console command.
@@ -37,26 +36,12 @@ class SendAppointmentReminders extends Command
         $this->info('Starting appointment reminder process...');
 
         try {
-            // Get appointments that are 2 hours away from now
-            $reminderTime = Carbon::now()->addHours(2);
-
-            // Find appointments within the next 2 hours (with 30-minute window)
-            $startTime = $reminderTime->copy()->subMinutes(30);
-            $endTime = $reminderTime->copy()->addMinutes(30);
-
-            $appointments = Appointment::with([
-                'user:id,name,phone,email,fcm_token',
-                'providerType.provider:id,name_of_manager,phone,email,fcm_token',
-                'providerType:id,name',
-                'address'
-            ])
-                ->whereBetween('date', [$startTime, $endTime])
-                ->where('appointment_status', 2) // Pending or Accepted
-                ->get()->filter(function ($appointment) {
-                    // ✅ Check if reminder already sent using cache
-                    $cacheKey = "appointment_reminder_sent_{$appointment->id}";
-                    return !Cache::has($cacheKey);
-                });
+            $now = Carbon::now();
+            $appointments = Appointment::with(['user', 'providerType.provider', 'address'])
+                ->where('date', '>', $now)
+                ->where('date', '<=', $now->copy()->addMinutes(30))
+                ->where('appointment_status', 2)
+                ->get();
 
             if ($appointments->isEmpty()) {
                 $this->info('No appointments found requiring reminders.');
@@ -74,9 +59,6 @@ class SendAppointmentReminders extends Command
                         $this->displayTestInfo($appointment);
                     } else {
                         $this->sendReminders($appointment);
-                        // ✅ Mark as sent in cache (expires in 24 hours)
-                        $cacheKey = "appointment_reminder_sent_{$appointment->id}";
-                        Cache::put($cacheKey, true, now()->addHours(24));
                     }
 
                     $successCount++;
@@ -97,7 +79,7 @@ class SendAppointmentReminders extends Command
                 }
             }
 
-            return Command::SUCCESS;
+            return $errorCount ? Command::FAILURE : Command::SUCCESS;
         } catch (\Exception $e) {
             $this->error('Error in reminder process: ' . $e->getMessage());
             Log::error('Appointment reminder command failed: ' . $e->getMessage());
@@ -113,17 +95,10 @@ class SendAppointmentReminders extends Command
         $appointmentTime = Carbon::parse($appointment->date);
         $timeUntil = Carbon::now()->diffInMinutes($appointmentTime);
 
-        // Send reminder to user
-        if ($appointment->user && $appointment->user->fcm_token) {
+        if ($appointment->user) {
             $this->sendUserReminder($appointment, $timeUntil);
         }
-
-        // Send reminder to provider
-        if (
-            $appointment->providerType &&
-            $appointment->providerType->provider &&
-            $appointment->providerType->provider->fcm_token
-        ) {
+        if ($appointment->providerType?->provider && $appointment->user) {
             $this->sendProviderReminder($appointment, $timeUntil);
         }
 
@@ -159,8 +134,9 @@ class SendAppointmentReminders extends Command
             'appointment_date' => $appointment->date->toISOString()
         ];
 
-        app(NotificationService::class)->notifyUser(
-            $appointment->user_id,
+        app(NotificationService::class)->appointmentReminder(
+            $appointment->user,
+            "upcoming:{$appointment->id}:{$appointment->date->timestamp}",
             $title,
             $body,
             array_merge($data, [
@@ -203,8 +179,9 @@ class SendAppointmentReminders extends Command
             'appointment_date' => $appointment->date->toISOString()
         ];
 
-        app(NotificationService::class)->notifyProvider(
-            $appointment->providerType->provider->id,
+        app(NotificationService::class)->appointmentReminder(
+            $appointment->providerType->provider,
+            "upcoming:{$appointment->id}:{$appointment->date->timestamp}",
             $title,
             $body,
             array_merge($data, [

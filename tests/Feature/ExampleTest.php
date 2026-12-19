@@ -12,10 +12,10 @@ class ExampleTest extends TestCase
      *
      * @return void
      */
-    public function test_the_application_returns_a_successful_response()
+    public function test_database_reset_is_not_exposed_as_a_public_web_route()
     {
-        $response = $this->get('/');
+        $response = $this->get('/migrate-refresh');
 
-        $response->assertStatus(200);
+        $response->assertNotFound();
     }
 }

@@ -34,26 +34,22 @@ class AutoCancelAppointment implements ShouldQueue
     public function handle()
     {
         try {
-            // Reload appointment to get current status
-            $appointment = Appointment::find($this->appointmentId);
-
-            if (!$appointment) {
-                Log::warning("Auto-cancel: Appointment #{$this->appointmentId} not found");
-                return;
-            }
-
-            // Only cancel if still in Pending status (status = 1)
-            if ($appointment->appointment_status == 1) {
-                DB::beginTransaction();
-
-                // Update appointment to Canceled
+            $appointment = DB::transaction(function () {
+                $appointment = Appointment::lockForUpdate()->find($this->appointmentId);
+                if (!$appointment || (int) $appointment->appointment_status !== 1) {
+                    return null;
+                }
+                if ($appointment->payment_type === 'wallet') {
+                    app(\App\Services\AppointmentWallet::class)->refund($appointment);
+                }
                 $appointment->appointment_status = 5;
                 $appointment->reason_of_cancel = 'Automatically canceled - Provider did not respond within ' . $this->timeoutMinutes . ' minute(s)';
                 $appointment->canceled_at = now();
                 $appointment->save();
+                return $appointment;
+            });
 
-                DB::commit();
-
+            if ($appointment) {
                 // Send notification to user
                 $title = "Appointment Canceled";
                 $body = "Your appointment #{$appointment->number} was automatically canceled because the provider was not available to accept it.";
@@ -76,12 +72,10 @@ class AutoCancelAppointment implements ShouldQueue
                 }
 
                 Log::info("Appointment #{$this->appointmentId} auto-canceled after {$this->timeoutMinutes} minute(s)");
-            } else {
-                Log::info("Appointment #{$this->appointmentId} was accepted before auto-cancel timeout. Current status: {$appointment->appointment_status}");
             }
         } catch (\Exception $e) {
-            DB::rollBack();
             Log::error("Auto-cancel error for appointment #{$this->appointmentId}: " . $e->getMessage());
+            throw $e;
         }
     }
 }

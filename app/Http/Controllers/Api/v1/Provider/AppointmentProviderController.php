@@ -11,6 +11,7 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Hash;
 use App\Http\Controllers\Admin\FCMController; // <-- Import the FCMController here
 use App\Models\Appointment;
+use App\Services\AppointmentWallet;
 use App\Models\ParentStudent;
 use App\Models\Setting;
 use App\Models\WalletTransaction;
@@ -97,7 +98,9 @@ class AppointmentProviderController extends Controller
         ];
 
         foreach ($appointments as $appointment) {
-            $commission = ($appointment->total_prices * $commissionRate) / 100;
+            $commission = $appointment->wallet_provider_credit !== null
+                ? round($appointment->total_prices - $appointment->wallet_provider_credit, 2)
+                : ($appointment->total_prices * $commissionRate) / 100;
             $providerEarnings = $appointment->total_prices - $commission;
 
             $report['total_amount'] += $appointment->total_prices;
@@ -279,7 +282,8 @@ class AppointmentProviderController extends Controller
 
         // Add payment options info
         $appointment->payment_options = [
-            'can_pay_with_wallet' => $appointment->user->balance >= $appointment->total_prices,
+            'can_pay_with_wallet' => ($appointment->payment_type === 'wallet' && (int) $appointment->payment_status === 1)
+                || $appointment->user->balance >= $appointment->total_prices,
             'user_wallet_balance' => $appointment->user->balance,
             'required_amount' => $appointment->total_prices
         ];
@@ -307,25 +311,42 @@ class AppointmentProviderController extends Controller
             return $this->error_response('Validation error', $validator->errors());
         }
 
-        $appointment = \App\Models\Appointment::whereHas('providerType', function ($q) use ($provider) {
-            $q->where('provider_id', $provider->id);
-        })->with(['user', 'providerType.provider', 'providerType'])->find($appointmentId);
+        DB::beginTransaction();
+        try {
+            $appointment = \App\Models\Appointment::whereHas('providerType', function ($q) use ($provider) {
+                $q->where('provider_id', $provider->id);
+            })->with(['user', 'providerType.provider'])->lockForUpdate()->find($appointmentId);
 
-        if (!$appointment) {
-            return $this->error_response('Not found', 'Appointment not found');
-        }
+            if (!$appointment) {
+                DB::rollBack();
+                return $this->error_response('Not found', 'Appointment not found');
+            }
 
-        $currentStatus = $appointment->appointment_status;
-        $newStatus = $request->status;
+            $currentStatus = (int) $appointment->appointment_status;
+            $newStatus = (int) $request->status;
+            if ($currentStatus === $newStatus) {
+                DB::commit();
+                return $this->success_response('Appointment status updated successfully', [
+                    'appointment' => $appointment,
+                    'status_text' => $this->getAppointmentStatusText($newStatus),
+                ]);
+            }
+            if (!$this->isValidStatusTransition($currentStatus, $newStatus)) {
+                DB::rollBack();
+                return $this->error_response('Cannot update appointment in its current status', []);
+            }
 
-        // Handle completing appointment (status 4)
-        if ($newStatus == 4) {
-            try {
-                DB::beginTransaction();
+            // Handle completing appointment (status 4)
+            if ($newStatus == 4) {
 
                 // Update appointment status
                 $appointment->appointment_status = 4;
-                $appointment->payment_status = 1;
+                if ($appointment->payment_type === 'wallet') {
+                    app(AppointmentWallet::class)->complete($appointment);
+                } else {
+                    $appointment->payment_status = 1;
+                    $this->recordAppointmentForSettlement($appointment);
+                }
 
                 if ($request->filled('note')) {
                     $appointment->note = $request->note;
@@ -333,24 +354,21 @@ class AppointmentProviderController extends Controller
 
                 $appointment->save();
 
-                // Record in appointment_settlements for tracking
-                $this->recordAppointmentForSettlement($appointment);
-
                 // ✅ ✅ منح النقاط - كود بسيط وواضح ✅ ✅
                 if ($appointment->points_awarded != 1) {
                     $user = $appointment->user;
-                    
+
                     if ($user) {
                         try {
                             // منح نقاط الصالون (سيمنح VIP تلقائياً إذا كان موجود)
                             $transaction = $this->pointsService->awardSalonBookingPoints($user, $appointment);
-                            
+
                             if ($transaction) {
                                 // تحديث appointment بعدد النقاط الممنوحة
                                 $appointment->points_earned = $transaction->points;
                                 $appointment->points_awarded = 1;
                                 $appointment->save();
-                                
+
                                 \Log::info("Points awarded for appointment", [
                                     'appointment_id' => $appointment->id,
                                     'user_id' => $user->id,
@@ -370,7 +388,9 @@ class AppointmentProviderController extends Controller
                 // Send notification to user
                 $this->sendAppointmentCompletedNotificationToUser($appointment);
 
-                $message = 'Appointment completed successfully. Payment will be settled in the next cycle.';
+                $message = $appointment->payment_type === 'wallet'
+                    ? 'Appointment completed successfully. Payment credited to your wallet.'
+                    : 'Appointment completed successfully. Payment will be settled in the next cycle.';
                 if ($appointment->points_earned > 0) {
                     $message .= " User earned {$appointment->points_earned} points!";
                 }
@@ -381,30 +401,33 @@ class AppointmentProviderController extends Controller
                     'payment_type' => $appointment->payment_type,
                     'points_earned' => $appointment->points_earned
                 ]);
-            } catch (\Exception $e) {
-                DB::rollback();
-                return $this->error_response('Failed to complete appointment', ['error' => $e->getMessage()]);
             }
+
+            if ($newStatus === 5 && $appointment->payment_type === 'wallet') {
+                app(AppointmentWallet::class)->refund($appointment);
+            }
+            $appointment->appointment_status = $newStatus;
+
+            if ($request->filled('note')) {
+                $appointment->note = $request->note;
+            }
+            if ($request->filled('reason_of_cancel')) {
+                $appointment->reason_of_cancel = $request->reason_of_cancel;
+            }
+
+            $appointment->save();
+
+            DB::commit();
+            $this->sendAppointmentStatusNotificationToUser($appointment, $currentStatus, $newStatus);
+
+            return $this->success_response('Appointment status updated successfully', [
+                'appointment' => $appointment,
+                'status_text' => $this->getAppointmentStatusText($newStatus)
+            ]);
+        } catch (\Exception $e) {
+            DB::rollBack();
+            return $this->error_response('Failed to update appointment status', ['error' => $e->getMessage()]);
         }
-
-        // For other status changes
-        $appointment->appointment_status = $newStatus;
-
-        if ($request->filled('note')) {
-            $appointment->note = $request->note;
-        }
-        if ($request->filled('reason_of_cancel')) {
-            $appointment->reason_of_cancel = $request->reason_of_cancel;
-        }
-
-        $appointment->save();
-
-        $this->sendAppointmentStatusNotificationToUser($appointment, $currentStatus, $newStatus);
-
-        return $this->success_response('Appointment status updated successfully', [
-            'appointment' => $appointment,
-            'status_text' => $this->getAppointmentStatusText($newStatus)
-        ]);
     }
 
     /**
@@ -480,7 +503,10 @@ class AppointmentProviderController extends Controller
     {
         try {
             $title = "Appointment Completed";
-            $body = "Your appointment #{$appointment->number} has been completed. Payment method: {$appointment->payment_type}. Settlement will be processed in the next cycle.";
+            $body = "Your appointment #{$appointment->number} has been completed. Payment method: {$appointment->payment_type}.";
+            if ($appointment->payment_type !== 'wallet') {
+                $body .= ' Settlement will be processed in the next cycle.';
+            }
             
             // ✅ إضافة معلومات النقاط إلى الإشعار
             if ($appointment->points_earned > 0) {
@@ -650,8 +676,10 @@ class AppointmentProviderController extends Controller
     {
         $validTransitions = [
             1 => [2, 5], // From Pending: can go to Accepted or Canceled
-            2 => [3, 5], // From Accepted: can go to On The Way or Canceled
-            3 => [4, 5], // From On The Way: can go to Delivered or Canceled
+            2 => [3, 7, 5], // Hourly travel or salon arrival
+            3 => [6, 4, 5],
+            7 => [6, 5],
+            6 => [4, 5],
             4 => [],     // From Delivered: no transitions allowed
             5 => []      // From Canceled: no transitions allowed
         ];

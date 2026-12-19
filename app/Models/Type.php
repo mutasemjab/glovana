@@ -14,6 +14,16 @@ class Type extends Model
 
     protected $appends = ['name']; 
 
+    public function supportsInstant(): bool
+    {
+        return $this->booking_type === 'hourly' || (bool) $this->instant_service;
+    }
+
+    public function scopeInstantBookable($query)
+    {
+        return $query->where(fn ($type) => $type->where('booking_type', 'hourly')->orWhere('instant_service', true));
+    }
+
     public function getNameAttribute()
     {
         $lang = request()->header('Accept-Language') ?? App::getLocale();

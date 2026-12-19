@@ -46,7 +46,9 @@ use Spatie\Permission\Models\Permission;
 |
 */
 
-define('PAGINATION_COUNT', 11);
+if (!defined('PAGINATION_COUNT')) {
+    define('PAGINATION_COUNT', 11);
+}
 Route::group(['prefix' => LaravelLocalization::setLocale(), 'middleware' => ['localeSessionRedirect', 'localizationRedirect', 'localeViewPath']], function () {
 
 

@@ -44,6 +44,8 @@
                                         <option value="3" {{ $appointment->appointment_status == 3 ? 'selected' : '' }}>{{ __('messages.on_the_way') }}</option>
                                         <option value="4" {{ $appointment->appointment_status == 4 ? 'selected' : '' }}>{{ __('messages.delivered') }}</option>
                                         <option value="5" {{ $appointment->appointment_status == 5 ? 'selected' : '' }}>{{ __('messages.canceled') }}</option>
+                                        <option value="6" {{ $appointment->appointment_status == 6 ? 'selected' : '' }}>{{ __('messages.working') }}</option>
+                                        <option value="7" {{ $appointment->appointment_status == 7 ? 'selected' : '' }}>{{ __('messages.arrived') }}</option>
                                     </select>
                                     @error('appointment_status')
                                         <div class="invalid-feedback">{{ $message }}</div>

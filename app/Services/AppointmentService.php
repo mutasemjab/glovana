@@ -21,6 +21,14 @@ class AppointmentService
     {
         DB::beginTransaction();
         try {
+            $appointment = Appointment::lockForUpdate()->findOrFail($appointment->id);
+            if ((int) $appointment->appointment_status === 5) {
+                DB::commit();
+                return true;
+            }
+            if ($appointment->payment_type === 'wallet') {
+                app(AppointmentWallet::class)->refund($appointment);
+            }
             $now = Carbon::now();
             
             // Update appointment

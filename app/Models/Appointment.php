@@ -54,6 +54,21 @@ class Appointment extends Model
             ->useLogName('appointment'); // Custom log name for filtering
     }
 
+    // The mobile checkout offers instant appointments with one hour of lead time.
+    public const INSTANT_LEAD_HOURS = 1;
+
+    public function scopeOverlapping($query, $start, $end)
+    {
+        $endExpression = $this->getConnection()->getDriverName() === 'sqlite'
+            ? "datetime(date, '+' || COALESCE(number_of_hours, 1) || ' hours')"
+            : 'DATE_ADD(`date`, INTERVAL COALESCE(number_of_hours, 1) HOUR)';
+        return $query->whereNotIn('appointment_status', [4, 5])
+            ->where(fn ($times) => $times->where('date', '<', $end)
+                ->orWhere(fn ($assigned) => $assigned->where('appointment_type', 'instant')
+                    ->where('created_at', '<', $end)))
+            ->whereRaw($endExpression . ' > ?', [$start->toDateTimeString()]);
+    }
+
     public function appointmentServices()
     {
         return $this->hasMany(AppointmentService::class);

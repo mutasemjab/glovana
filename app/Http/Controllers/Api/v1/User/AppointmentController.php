@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api\v1\User;
 use App\Http\Controllers\Admin\FCMController;
 use App\Http\Controllers\Controller;
 use App\Models\Appointment;
+use App\Services\AppointmentWallet;
 use App\Models\AppointmentService;
 use App\Models\ProviderType;
 use App\Models\Coupon;
@@ -206,7 +207,7 @@ class AppointmentController extends Controller
                 return $this->error_response('Invalid provider type', null);
             }
 
-            if ($bookingAvailabilityResponse = $this->ensureProviderTypeIsBookable($providerType)) {
+            if ($bookingAvailabilityResponse = $this->ensureProviderTypeIsBookable($providerType, $request->input('appointment_type', 'scheduled'))) {
                 return $bookingAvailabilityResponse;
             }
 
@@ -215,7 +216,7 @@ class AppointmentController extends Controller
             // Dynamic validation based on booking type
             $rules = [
                 'provider_type_id' => 'required|exists:provider_types,id',
-                'date' => 'required|date|after:today',
+                'date' => $request->appointment_type === 'instant' ? 'required|date' : 'required|date|after:today',
                 'address_id' => 'required|exists:user_addresses,id',
                 'delivery_fee' => 'nullable',
                 'note' => 'nullable|string|max:1000',
@@ -243,42 +244,23 @@ class AppointmentController extends Controller
                 return $this->error_response('Validation error', $validator->errors());
             }
 
-            if ($bookingType === 'service' && !is_null($providerType->number_of_work)) {
-                $serviceConflict = $this->findServiceBookingConflict(
-                    $providerType,
-                    $request->date
-                );
-
-                if ($serviceConflict) {
-                    return $this->error_response(
-                        'Selected time is fully booked',
-                        [
-                            'message' => 'The selected service time has reached the provider booking limit. Please choose another time.',
-                            'conflict' => $serviceConflict,
-                        ]
-                    );
-                }
-            } elseif ($bookingType === 'hourly') {
-                $hourlyConflict = $this->findHourlyBookingConflict(
-                    $providerType,
-                    $request->date,
-                    $request->number_of_hours
-                );
-
-                if ($hourlyConflict) {
-                    return $this->error_response(
-                        'Selected hour is already booked',
-                        [
-                            'message' => 'The selected hourly slot has reached the provider booking limit. Please choose another time.',
-                            'conflict' => $hourlyConflict,
-                        ]
-                    );
-                }
-            }
-
             DB::beginTransaction();
-
             try {
+                // A worker can offer multiple instant services on one account.
+                \App\Models\Provider::whereKey($providerType->provider_id)->lockForUpdate()->firstOrFail();
+                $providerType = ProviderType::lockForUpdate()->findOrFail($providerType->id);
+                $instant = $request->appointment_type === 'instant';
+                $requestedDate = $instant ? now()->startOfMinute()->addHours(Appointment::INSTANT_LEAD_HOURS) : $request->date;
+                $hours = $bookingType === 'hourly' ? (int) $request->number_of_hours : 1;
+                if ($unavailable = $this->ensureProviderTypeIsBookable($providerType, $instant ? 'instant' : 'scheduled')) {
+                    DB::rollBack();
+                    return $unavailable;
+                }
+                if ($this->bookingConflicts($providerType, $requestedDate, $hours, $instant, null)) {
+                    DB::rollBack();
+                    return $this->error_response('Selected time is already booked', []);
+                }
+
                 $pointsService = app(\App\Services\PointsService::class);
                 $usePoints = $request->boolean('use_points');
 
@@ -333,7 +315,8 @@ class AppointmentController extends Controller
 
 
                 if ($request->payment_type === 'wallet') {
-                    if ($user->balance < $finalTotal) {
+                    $user = \App\Models\User::lockForUpdate()->findOrFail($user->id);
+                    if (round($user->balance - $finalTotal, 8) < 0) {
                         DB::rollback();
                         return $this->error_response('Insufficient wallet balance', [
                             'required_amount' => $finalTotal,
@@ -352,7 +335,7 @@ class AppointmentController extends Controller
                 $appointment = Appointment::create([
                     'user_id' => $user->id,
                     'provider_type_id' => $request->provider_type_id,
-                    'date' => $request->date,
+                    'date' => $requestedDate,
                     'address_id' => $request->address_id,
                     'note' => $request->note,
                     'payment_type' => $request->payment_type,
@@ -437,6 +420,9 @@ class AppointmentController extends Controller
                     $appointment->save();
                 }
 
+                if ($appointment->payment_type === 'wallet') {
+                    app(AppointmentWallet::class)->collect($appointment);
+                }
                 if ($couponId) {
                     $couponService->markAsUsed($couponId, $user->id);
                 }
@@ -467,6 +453,8 @@ class AppointmentController extends Controller
                 DB::rollback();
                 throw $e;
             }
+        } catch (\DomainException $e) {
+            return $this->error_response($e->getMessage(), []);
         } catch (\Exception $e) {
             return $this->error_response('Failed to create appointment', ['error' => $e->getMessage()]);
         }
@@ -479,122 +467,52 @@ class AppointmentController extends Controller
     {
         // Dispatch the job with delay
         \App\Jobs\AutoCancelAppointment::dispatch($appointmentId, $userId, $providerId, self::AUTO_CANCEL_TIMEOUT_MINUTES)
-            ->delay(now()->addMinutes(self::AUTO_CANCEL_TIMEOUT_MINUTES));
+            ->delay(now()->addMinutes(self::AUTO_CANCEL_TIMEOUT_MINUTES))->afterCommit();
         
         \Log::info("Auto-cancel job scheduled for appointment #{$appointmentId} - will execute in " . self::AUTO_CANCEL_TIMEOUT_MINUTES . " minute(s)");
     }
 
-    private function findServiceBookingConflict($providerType, $requestedDate, $ignoredAppointmentId = null)
+    private function bookingConflicts(ProviderType $profile, $date, int $hours, bool $instant, ?int $ignoreId): bool
     {
-        if (is_null($providerType->number_of_work)) {
-            return null;
+        $start = \Carbon\Carbon::parse($date);
+        $end = $start->copy()->addHours($hours);
+        $bookings = Appointment::overlapping($instant ? now()->min($start) : $start, $end);
+        if ($profile->type->supportsInstant()) {
+            $bookings->whereHas('providerType', fn ($p) => $p->where('provider_id', $profile->provider_id)
+                ->whereHas('type', fn ($type) => $type->instantBookable()));
+        } else {
+            $bookings->where('provider_type_id', $profile->id);
+        }
+        $existing = $bookings
+            ->when($ignoreId, fn ($query) => $query->where('id', '!=', $ignoreId))
+            ->get(['provider_type_id', 'date', 'number_of_hours', 'appointment_type']);
+
+        // An instant assignment occupies this worker for the full interval.
+        if ($instant || $existing->contains('appointment_type', 'instant')) {
+            return $existing->isNotEmpty();
+        }
+        if ($profile->type->booking_type === 'service' && $profile->number_of_work === null) {
+            return false;
         }
 
-        $slotStart = \Carbon\Carbon::parse($requestedDate)->copy()->setSecond(0);
-        $slotEnd = $slotStart->copy()->addHour();
-        $maxBookings = max((int) $providerType->number_of_work, 1);
-
-        $query = Appointment::query()
-            ->where('provider_type_id', $providerType->id)
-            ->whereNotIn('appointment_status', [4, 5])
-            ->where('date', '>=', $slotStart->format('Y-m-d H:i:s'))
-            ->where('date', '<', $slotEnd->format('Y-m-d H:i:s'));
-
-        if (!is_null($ignoredAppointmentId)) {
-            $query->where('id', '!=', $ignoredAppointmentId);
+        // Count simultaneous work, including appointments that began before this slot.
+        $events = [];
+        foreach ($existing->where('provider_type_id', $profile->id) as $booking) {
+            $from = max($start->timestamp, $booking->date->timestamp);
+            $until = min($end->timestamp, $booking->date->copy()->addHours($booking->number_of_hours ?? 1)->timestamp);
+            $events[$from] = ($events[$from] ?? 0) + 1;
+            $events[$until] = ($events[$until] ?? 0) - 1;
         }
-
-        $currentBookings = $query->count();
-
-        if ($currentBookings < $maxBookings) {
-            return null;
-        }
-
-        return [
-            'date' => $slotStart->format('Y-m-d'),
-            'start_time' => $slotStart->format('H:i'),
-            'end_time' => $slotEnd->format('H:i'),
-            'current_bookings' => $currentBookings,
-            'max_bookings' => $maxBookings,
-        ];
-    }
-
-    private function findHourlyBookingConflict($providerType, $requestedDate, $numberOfHours = 1, $ignoredAppointmentId = null)
-    {
-        $slotStart = \Carbon\Carbon::parse($requestedDate)->copy()->setSecond(0);
-        $slotCount = max((int) ($numberOfHours ?? 1), 1);
-        $slotEnd = $slotStart->copy()->addHours($slotCount);
-        $maxBookings = max((int) ($providerType->number_of_work ?? 1), 1);
-
-        $query = Appointment::query()
-            ->where('provider_type_id', $providerType->id)
-            ->whereNotIn('appointment_status', [4, 5])
-            ->where('date', '<', $slotEnd->format('Y-m-d H:i:s'))
-            ->whereRaw(
-                'DATE_ADD(`date`, INTERVAL COALESCE(number_of_hours, 1) HOUR) > ?',
-                [$slotStart->format('Y-m-d H:i:s')]
-            );
-
-        if (!is_null($ignoredAppointmentId)) {
-            $query->where('id', '!=', $ignoredAppointmentId);
-        }
-
-        $overlappingAppointments = $query
-            ->orderBy('date')
-            ->get(['id', 'date', 'number_of_hours']);
-
-        if ($overlappingAppointments->isEmpty()) {
-            return null;
-        }
-
-        $slotCounts = [];
-
-        foreach ($overlappingAppointments as $appointment) {
-            $appointmentStart = $appointment->date instanceof \Carbon\Carbon
-                ? $appointment->date->copy()
-                : \Carbon\Carbon::parse($appointment->date);
-            $appointmentHours = max((int) ($appointment->number_of_hours ?? 1), 1);
-
-            for ($offset = 0; $offset < $appointmentHours; $offset++) {
-                $occupiedSlot = $appointmentStart->copy()->addHours($offset);
-
-                if ($occupiedSlot->lt($slotStart) || !$occupiedSlot->lt($slotEnd)) {
-                    continue;
-                }
-
-                $slotKey = $occupiedSlot->format('Y-m-d H:i');
-
-                if (!array_key_exists($slotKey, $slotCounts)) {
-                    $slotCounts[$slotKey] = [
-                        'date' => $occupiedSlot->format('Y-m-d'),
-                        'start_time' => $occupiedSlot->format('H:i'),
-                        'end_time' => $occupiedSlot->copy()->addHour()->format('H:i'),
-                        'current_bookings' => 0,
-                    ];
-                }
-
-                $slotCounts[$slotKey]['current_bookings']++;
+        ksort($events, SORT_NUMERIC);
+        $occupied = 0;
+        $capacity = max(1, (int) $profile->number_of_work);
+        foreach ($events as $change) {
+            $occupied += $change;
+            if ($occupied >= $capacity) {
+                return true;
             }
         }
-
-        for ($offset = 0; $offset < $slotCount; $offset++) {
-            $requestedSlot = $slotStart->copy()->addHours($offset);
-            $slotKey = $requestedSlot->format('Y-m-d H:i');
-            $currentBookings = $slotCounts[$slotKey]['current_bookings'] ?? 0;
-
-            if ($currentBookings >= $maxBookings) {
-                return [
-                    'date' => $slotCounts[$slotKey]['date'] ?? $requestedSlot->format('Y-m-d'),
-                    'start_time' => $slotCounts[$slotKey]['start_time'] ?? $requestedSlot->format('H:i'),
-                    'end_time' => $slotCounts[$slotKey]['end_time'] ?? $requestedSlot->copy()->addHour()->format('H:i'),
-                    'current_bookings' => $currentBookings,
-                    'max_bookings' => $maxBookings,
-                    'number_of_hours' => $slotCount,
-                ];
-            }
-        }
-
-        return null;
+        return false;
     }
 
     /**
@@ -647,9 +565,9 @@ class AppointmentController extends Controller
         ];
     }
 
-    private function ensureProviderTypeIsBookable(ProviderType $providerType)
+    private function ensureProviderTypeIsBookable(ProviderType $providerType, string $appointmentType)
     {
-        if ((int) $providerType->status === 1 && (int) $providerType->activate === 1) {
+        if ($providerType->canAcceptBooking($appointmentType)) {
             return null;
         }
 
@@ -690,7 +608,7 @@ class AppointmentController extends Controller
                 return $this->error_response('Invalid provider type', null);
             }
 
-            if ($bookingAvailabilityResponse = $this->ensureProviderTypeIsBookable($providerType)) {
+            if ($bookingAvailabilityResponse = $this->ensureProviderTypeIsBookable($providerType, $appointment->appointment_type ?? 'scheduled')) {
                 return $bookingAvailabilityResponse;
             }
 
@@ -721,50 +639,27 @@ class AppointmentController extends Controller
                 return $this->error_response('Validation error', $validator->errors());
             }
 
-            if ($bookingType === 'service' && !is_null($providerType->number_of_work)) {
-                $requestedDate = $request->filled('date') ? $request->date : $appointment->date;
-                $serviceConflict = $this->findServiceBookingConflict(
-                    $providerType,
-                    $requestedDate,
-                    $appointment->id
-                );
-
-                if ($serviceConflict) {
-                    return $this->error_response(
-                        'Selected time is fully booked',
-                        [
-                            'message' => 'The selected service time has reached the provider booking limit. Please choose another time.',
-                            'conflict' => $serviceConflict,
-                        ]
-                    );
-                }
-            } elseif ($bookingType === 'hourly') {
-                $requestedDate = $request->filled('date') ? $request->date : $appointment->date;
-                $requestedHours = $request->filled('number_of_hours')
-                    ? $request->number_of_hours
-                    : ($appointment->number_of_hours ?? 1);
-
-                $hourlyConflict = $this->findHourlyBookingConflict(
-                    $providerType,
-                    $requestedDate,
-                    $requestedHours,
-                    $appointment->id
-                );
-
-                if ($hourlyConflict) {
-                    return $this->error_response(
-                        'Selected hour is already booked',
-                        [
-                            'message' => 'The selected hourly slot has reached the provider booking limit. Please choose another time.',
-                            'conflict' => $hourlyConflict,
-                        ]
-                    );
-                }
-            }
-
             DB::beginTransaction();
-
             try {
+                $appointment = Appointment::lockForUpdate()->findOrFail($appointment->id);
+                \App\Models\Provider::whereKey($providerType->provider_id)->lockForUpdate()->firstOrFail();
+                $providerType = ProviderType::lockForUpdate()->findOrFail($providerType->id);
+                if (!in_array($appointment->appointment_status, [1, 2])) {
+                    DB::rollBack();
+                    return $this->error_response('Invalid operation', 'Cannot edit appointment in current status');
+                }
+                $instant = $appointment->appointment_type === 'instant';
+                $requestedDate = $request->date ?? $appointment->date;
+                $hours = $bookingType === 'hourly' ? (int) ($request->number_of_hours ?? $appointment->number_of_hours ?? 1) : 1;
+                if ($unavailable = $this->ensureProviderTypeIsBookable($providerType, $instant ? 'instant' : 'scheduled')) {
+                    DB::rollBack();
+                    return $unavailable;
+                }
+                if ($this->bookingConflicts($providerType, $requestedDate, $hours, $instant, $appointment->id)) {
+                    DB::rollBack();
+                    return $this->error_response('Selected time is already booked', []);
+                }
+
                 $pointsService = app(\App\Services\PointsService::class);
                 $usePoints = $request->has('use_points')
                     ? $request->boolean('use_points')
@@ -786,6 +681,9 @@ class AppointmentController extends Controller
                 }
 
                 if ($request->filled('payment_type')) {
+                    if ($appointment->payment_type === 'wallet' && $request->payment_type !== 'wallet') {
+                        app(AppointmentWallet::class)->refund($appointment);
+                    }
                     $appointment->payment_type = $request->payment_type;
                 }
 
@@ -877,17 +775,6 @@ class AppointmentController extends Controller
                     }
                 }
 
-                if ($request->filled('payment_type') &&
-                    $request->payment_type === 'wallet' &&
-                    $user->balance < max($baseTotalBeforePoints - $pointsDiscountAmount, 0)) {
-                    DB::rollback();
-                    return $this->error_response('Insufficient wallet balance', [
-                        'required_amount' => max($baseTotalBeforePoints - $pointsDiscountAmount, 0),
-                        'current_balance' => $user->balance,
-                        'message' => 'Your wallet balance is insufficient. Please add funds or choose a different payment method.'
-                    ]);
-                }
-
                 if ($request->has('use_points') || $pricingRecalculated) {
                     $appointment->total_prices = max(
                         $baseTotalBeforePoints - $pointsDiscountAmount,
@@ -917,6 +804,9 @@ class AppointmentController extends Controller
                     $appointment->save();
                 }
 
+                if ($appointment->payment_type === 'wallet') {
+                    app(AppointmentWallet::class)->collect($appointment);
+                }
                 DB::commit();
 
                 // Load the complete appointment data
@@ -938,6 +828,8 @@ class AppointmentController extends Controller
                 DB::rollback();
                 throw $e;
             }
+        } catch (\DomainException $e) {
+            return $this->error_response($e->getMessage(), []);
         } catch (\Exception $e) {
             return $this->error_response('Failed to update appointment', ['error' => $e->getMessage()]);
         }
@@ -994,8 +886,16 @@ class AppointmentController extends Controller
                 DB::beginTransaction();
                 $pointsService = app(\App\Services\PointsService::class);
 
-                // Calculate if fine should be applied
+                $appointment = Appointment::lockForUpdate()->findOrFail($appointmentId);
+                if (in_array($appointment->appointment_status, [4, 5])) {
+                    DB::rollBack();
+                    return $this->error_response('Invalid operation', 'Cannot update completed or canceled appointment');
+                }
                 $fineData = $this->calculateUserCancellationFine($appointment);
+                if ($appointment->payment_type === 'wallet') {
+                    app(AppointmentWallet::class)->refund($appointment);
+                }
+                $user = \App\Models\User::lockForUpdate()->findOrFail($appointment->user_id);
 
                 // Update appointment to canceled
                 $appointment->appointment_status = 5;
@@ -1022,7 +922,8 @@ class AppointmentController extends Controller
                         'reason' => $fineData['fine_reason'],
                         'status' => 'Applied',
                         'applied_at' => $fineDiscount->applied_at,
-                        'hours_since_creation' => $fineData['hours_since_creation'],
+                        'hours_since_creation' => $appointment->created_at?->diffInHours(now()),
+                        'hours_until_appointment' => $fineData['hours_until_appointment'],
                         'cancellation_threshold_hours' => $fineData['threshold_hours']
                     ];
 
@@ -1061,11 +962,21 @@ class AppointmentController extends Controller
         } else {
             // Handle other status updates
             try {
-                $appointment->appointment_status = $request->status;
-                if ($request->filled('note')) {
-                    $appointment->note = $request->note;
-                }
-                $appointment->save();
+                $appointment = DB::transaction(function () use ($appointmentId, $request) {
+                    $appointment = Appointment::lockForUpdate()->findOrFail($appointmentId);
+                    if (in_array($appointment->appointment_status, [4, 5])) {
+                        throw new \DomainException('Cannot update completed or canceled appointment');
+                    }
+                    if ((int) $request->status === 4 && $appointment->payment_type === 'wallet') {
+                        app(AppointmentWallet::class)->complete($appointment);
+                    }
+                    $appointment->appointment_status = $request->status;
+                    if ($request->filled('note')) {
+                        $appointment->note = $request->note;
+                    }
+                    $appointment->save();
+                    return $appointment;
+                });
 
                 $responseData['appointment'] = $appointment;
 
@@ -1580,7 +1491,7 @@ class AppointmentController extends Controller
             'user_id' => $user->id,
             'appointment_id' => $appointment->id,
             'fine_amount' => $fineData['fine_amount'],
-            'hours_since_creation' => $fineData['hours_since_creation'],
+            'hours_until_appointment' => $fineData['hours_until_appointment'],
             'has_sufficient_balance' => $hasSufficientBalance,
             'fine_id' => $fineDiscount->id,
             'wallet_transaction_id' => $walletTransactionId
