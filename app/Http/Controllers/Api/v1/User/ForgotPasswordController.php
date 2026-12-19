@@ -3,21 +3,16 @@
 namespace App\Http\Controllers\Api\v1\User;
 
 use App\Http\Controllers\Controller;
-use Illuminate\Support\Facades\Validator;
 use Illuminate\Http\Request;
 use App\Models\User;
 use App\Traits\Responses;
-use Exception;
-use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
-use Illuminate\Support\Facades\Log;
 
 class ForgotPasswordController extends Controller
 {
 
     use Responses;
 
-    // 1) Check phone exists
     public function changePassword(Request $request)
     {
         $data = $request->validate([
@@ -35,57 +30,11 @@ class ForgotPasswordController extends Controller
 
     public function checkPhone(Request $request)
     {
-        $validator = Validator::make($request->all(), [
-            'phone' => 'required'
-        ]);
-
-        if ($validator->fails()) {
-            return $this->error_response("Validation error", $validator->errors());
-        }
-
-        $exists = User::where('phone', $request->phone)->exists();
-
-        if (! $exists) {
-            return $this->error_response("This phone is not registered", []);
-        }
-
-        return $this->success_response("Phone exists", []);
+        return app(\App\Services\PhoneVerification::class)->handle($request, User::class);
     }
 
-
-
-    // 2) Update password
     public function updatePassword(Request $request)
     {
-        $validator = Validator::make($request->all(), [
-            'phone' => 'required|exists:users,phone',
-            'password' => 'required|min:6'
-        ]);
-
-        if ($validator->fails()) {
-            return $this->error_response("Validation error", $validator->errors());
-        }
-
-        DB::beginTransaction();
-
-        try {
-            $user = User::where('phone', $request->phone)->first();
-
-            $user->password = Hash::make($request->password);
-            $user->save();
-
-            DB::commit();
-
-            return $this->success_response("Password updated successfully", [
-                "user" => $user
-            ]);
-
-        } catch (\Exception $e) {
-
-            DB::rollBack();
-            Log::error($e->getMessage());
-
-            return $this->error_response("Something went wrong", $e->getMessage());
-        }
+        return app(\App\Services\PhoneVerification::class)->handle($request, User::class, true);
     }
 }

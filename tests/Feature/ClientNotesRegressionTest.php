@@ -57,6 +57,62 @@ class ClientNotesRegressionTest extends TestCase
         DB::table('provider_types')->insert(['id' => 10, 'provider_id' => 4, 'type_id' => 1, 'status' => 1, 'activate' => 1]);
     }
 
+    public function test_reset_requires_recent_single_use_sms_for_the_same_role_and_phone(): void
+    {
+        config(['cache.default' => 'array', 'hashing.bcrypt.rounds' => 4]);
+        $sms = new class extends \App\Services\PhoneVerification {
+            public string $code;
+            protected function sendSms(string $phone, string $code): void { $this->code = $code; }
+        };
+        $this->app->instance(\App\Services\PhoneVerification::class, $sms);
+        $phone = '790000001';
+        foreach (['user', 'provider'] as $role) {
+            $table = $role.'s';
+            Schema::table($table, function (Blueprint $t) {
+                $t->string('phone')->nullable();
+                $t->string('password')->nullable();
+            });
+            DB::table($table)->update(['phone' => $phone, 'password' => 'original']);
+            DB::table($table)->insert(['id' => 33, 'phone' => '790000002']);
+        }
+        foreach (['user', 'provider'] as $role) {
+            $path = "/api/v1/$role/check-phone";
+            $reset = "/api/v1/$role/update-password";
+            $other = '/api/v1/'.($role === 'user' ? 'provider' : 'user');
+            $payload = ['phone' => $phone, 'password' => 'new-test-password'];
+            $this->postJson($reset, $payload)->assertJsonPath('status', false);
+            $send = ['phone' => $phone, 'action' => 'send', 'purpose' => 'reset'];
+            $res = $this->postJson($path, $send)->assertJsonPath('status', true);
+            $this->assertSame(['challenge'], array_keys($res->json('data')));
+            $this->postJson($path, $send)->assertJsonPath('status', false);
+            $verify = ['action' => 'verify', 'challenge' => $res->json('data.challenge'), 'code' => $sms->code] + $send;
+            $this->postJson($path, ['code' => '0000'] + $verify)->assertJsonPath('status', false);
+            $this->postJson($other.'/check-phone', $verify)->assertJsonPath('status', false);
+            $this->postJson($path, ['purpose' => 'auth'] + $verify)->assertJsonPath('status', false);
+            $proof = $this->postJson($path, $verify)->assertJsonPath('status', true)->json('data.reset_token');
+            $this->postJson($path, $verify)->assertJsonPath('status', false);
+            $payload['reset_token'] = $proof;
+            $this->postJson($other.'/update-password', $payload)->assertJsonPath('status', false);
+            $this->postJson($reset, ['phone' => '790000002'] + $payload)->assertJsonPath('status', false);
+            $this->assertDatabaseHas($role.'s', ['phone' => $phone, 'password' => 'original']);
+            $this->postJson($reset, $payload)->assertJsonPath('status', true);
+            $this->assertTrue(\Illuminate\Support\Facades\Hash::check($payload['password'], DB::table($role.'s')->where('phone', $phone)->value('password')));
+            $this->postJson($reset, $payload)->assertJsonPath('status', false);
+            $this->travel(46)->seconds();
+            $verify['challenge'] = $this->postJson($path, $send)->assertJsonPath('status', true)->json('data.challenge');
+            $verify['code'] = $sms->code;
+            for ($i = 0; $i < 5; ++$i) {
+                $this->postJson($path, ['code' => '0000'] + $verify)->assertJsonPath('status', false);
+            }
+            $this->postJson($path, $verify)->assertJsonPath('status', false);
+            $this->travel(46)->seconds();
+            $verify['challenge'] = $this->postJson($path, $send)->assertJsonPath('status', true)->json('data.challenge');
+            $verify['code'] = $sms->code;
+            $this->travel(301)->seconds();
+            $this->postJson($path, $verify)->assertJsonPath('status', false);
+        }
+    }
+
     public function test_admin_can_open_and_save_an_appointment_without_changing_wallet_state(): void
     {
         Schema::table('appointments', function (Blueprint $t) {
