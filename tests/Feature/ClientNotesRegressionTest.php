@@ -57,6 +57,32 @@ class ClientNotesRegressionTest extends TestCase
         DB::table('provider_types')->insert(['id' => 10, 'provider_id' => 4, 'type_id' => 1, 'status' => 1, 'activate' => 1]);
     }
 
+    public function test_admin_can_open_and_save_an_appointment_without_changing_wallet_state(): void
+    {
+        Schema::table('appointments', function (Blueprint $t) {
+            $t->integer('payment_status')->default(2);
+            $t->string('payment_type')->default('wallet');
+        });
+        DB::table('appointments')->insert(['id' => 64, 'number' => 63, 'provider_type_id' => 10,
+            'appointment_status' => 5, 'date' => '2026-12-21 04:01:12']);
+        $controller = app(\App\Http\Controllers\Admin\AppointmentController::class);
+        $view = $controller->edit(64);
+        $this->assertSame('admin.appointments.edit', $view->name());
+        $template = file_get_contents($view->getPath());
+        $html = \Illuminate\Support\Facades\Blade::render(
+            str_replace("@extends('layouts.admin')", "", $template)."\n@yield('content')",
+            $view->getData() + ['errors' => new \Illuminate\Support\ViewErrorBag()]
+        );
+        $this->assertStringContainsString(route('appointments.update', 64), $html);
+        $this->assertStringContainsString('#63', $html);
+        $this->assertStringContainsString('2026-12-21T04:01:12', $html);
+        $request = \Illuminate\Http\Request::create(route('appointments.update', 64), 'PUT', [
+            'appointment_status' => '5', 'payment_status' => '2', 'date' => '2026-12-21T04:01:12',
+        ]);
+        $this->assertSame(route('appointments.show', 64), $controller->update($request, 64)->getTargetUrl());
+        $this->assertDatabaseHas('appointments', ['id' => 64, 'appointment_status' => 5, 'payment_status' => 2]);
+    }
+
     public function test_password_changes_require_the_current_password_for_each_account_type(): void
     {
         foreach (['user' => \App\Models\User::find(3), 'provider' => Provider::find(4)] as $role => $account) {

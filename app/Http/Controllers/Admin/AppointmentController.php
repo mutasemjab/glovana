@@ -146,6 +146,15 @@ class AppointmentController extends Controller
         }
     }
 
+    public function edit($id)
+    {
+        $appointment = Appointment::with(["user", "providerType.provider"])->findOrFail($id);
+        $appointment->appointment_status_label = $this->getAppointmentStatusLabel($appointment->appointment_status);
+        $appointment->payment_status_label = $this->getPaymentStatusLabel($appointment->payment_status);
+        $appointment->is_vip_label = $appointment->providerType?->is_vip == 1 ? "VIP" : "Regular";
+        return view("admin.appointments.edit", compact("appointment"));
+    }
+
     /**
      * Update the specified appointment
      */
@@ -227,7 +236,7 @@ class AppointmentController extends Controller
                     );
                 }
 
-                return redirect()->route('admin.appointments.show', $appointment->id)
+                return redirect()->route('appointments.show', $appointment->id)
                     ->with('success', 'Appointment updated successfully');
 
             } catch (\Exception $e) {

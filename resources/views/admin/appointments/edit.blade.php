@@ -12,8 +12,8 @@
                 <div class="page-title-right">
                     <ol class="breadcrumb m-0">
                         <li class="breadcrumb-item"><a href="{{ route('admin.dashboard') }}">{{ __('messages.dashboard') }}</a></li>
-                        <li class="breadcrumb-item"><a href="{{ route('admin.appointments.index') }}">{{ __('messages.appointments') }}</a></li>
-                        <li class="breadcrumb-item"><a href="{{ route('admin.appointments.show', $appointment->id) }}">{{ __('messages.appointment_details') }}</a></li>
+                        <li class="breadcrumb-item"><a href="{{ route('appointments.index') }}">{{ __('messages.appointments') }}</a></li>
+                        <li class="breadcrumb-item"><a href="{{ route('appointments.show', $appointment->id) }}">{{ __('messages.appointment_details') }}</a></li>
                         <li class="breadcrumb-item active">{{ __('messages.edit') }}</li>
                     </ol>
                 </div>
@@ -21,7 +21,7 @@
         </div>
     </div>
 
-    <form action="{{ route('admin.appointments.update', $appointment->id) }}" method="POST">
+    <form action="{{ route('appointments.update', $appointment->id) }}" method="POST">
         @csrf
         @method('PUT')
         
@@ -70,8 +70,8 @@
                             <div class="col-md-12">
                                 <div class="mb-3">
                                     <label class="form-label">{{ __('messages.appointment_date') }} <span class="text-danger">*</span></label>
-                                    <input type="datetime-local" name="date" class="form-control @error('date') is-invalid @enderror" 
-                                           value="{{ old('date', $appointment->date->format('Y-m-d\TH:i')) }}" required>
+                                    <input type="datetime-local" step="1" name="date" class="form-control @error('date') is-invalid @enderror"
+                                           value="{{ old('date', $appointment->date->format('Y-m-d\TH:i:s')) }}" required>
                                     @error('date')
                                         <div class="invalid-feedback">{{ $message }}</div>
                                     @enderror
@@ -106,7 +106,7 @@
                     </div>
                     <div class="card-footer">
                         <div class="d-flex justify-content-between">
-                            <a href="{{ route('admin.appointments.show', $appointment->id) }}" class="btn btn-secondary">
+                            <a href="{{ route('appointments.show', $appointment->id) }}" class="btn btn-secondary">
                                 <i class="ri-arrow-left-line"></i> {{ __('messages.cancel') }}
                             </a>
                             <button type="submit" class="btn btn-primary">
@@ -116,41 +116,6 @@
                     </div>
                 </div>
 
-                <!-- Provider Assignment -->
-                <div class="card">
-                    <div class="card-header">
-                        <h5 class="card-title mb-0">{{ __('messages.provider_assignment') }}</h5>
-                    </div>
-                    <div class="card-body">
-                        <form action="{{ route('admin.appointments.assign-provider', $appointment->id) }}" method="POST" id="assignProviderForm">
-                            @csrf
-                            <div class="row">
-                                <div class="col-md-8">
-                                    <div class="mb-3">
-                                        <label class="form-label">{{ __('messages.assign_new_provider') }}</label>
-                                        <select name="provider_type_id" class="form-select" id="newProviderSelect">
-                                            <option value="">{{ __('messages.select_provider') }}</option>
-                                            @foreach($providerTypes as $providerType)
-                                                <option value="{{ $providerType->id }}" 
-                                                        {{ $appointment->provider_type_id == $providerType->id ? 'selected' : '' }}>
-                                                    {{ $providerType->name }} - {{ number_format($providerType->price_per_hour, 2) }} {{ __('messages.jd') }}/{{ __('messages.hour') }}
-                                                </option>
-                                            @endforeach
-                                        </select>
-                                    </div>
-                                </div>
-                                <div class="col-md-4">
-                                    <div class="mb-3">
-                                        <label class="form-label">&nbsp;</label>
-                                        <button type="submit" class="btn btn-warning d-block w-100" id="assignProviderBtn" disabled>
-                                            <i class="ri-user-settings-line"></i> {{ __('messages.assign_provider') }}
-                                        </button>
-                                    </div>
-                                </div>
-                            </div>
-                        </form>
-                    </div>
-                </div>
             </div>
 
             <!-- Appointment Summary (Read Only) -->
@@ -230,20 +195,20 @@
                     <div class="card-body">
                         <div class="mb-3">
                             <label class="form-label">{{ __('messages.provider_name') }}</label>
-                            <p class="form-control-static">{{ $appointment->providerType->provider->name_of_manager ?? __('messages.no_provider') }}</p>
+                            <p class="form-control-static">{{ $appointment->providerType?->provider->name_of_manager ?? __('messages.no_provider') }}</p>
                         </div>
                         <div class="mb-3">
                             <label class="form-label">{{ __('messages.service_name') }}</label>
-                            <p class="form-control-static">{{ $appointment->providerType->name }}</p>
+                            <p class="form-control-static">{{ $appointment->providerType?->name }}</p>
                         </div>
                         <div class="mb-3">
                             <label class="form-label">{{ __('messages.price_per_hour') }}</label>
-                            <p class="form-control-static">{{ number_format($appointment->providerType->price_per_hour, 2) }} {{ __('messages.jd') }}</p>
+                            <p class="form-control-static">{{ number_format($appointment->providerType?->price_per_hour ?? 0, 2) }} {{ __('messages.jd') }}</p>
                         </div>
                         <div class="mb-3">
                             <label class="form-label">{{ __('messages.vip_status') }}</label>
                             <p class="form-control-static">
-                                <span class="badge {{ $appointment->providerType->is_vip == 1 ? 'bg-warning' : 'bg-secondary' }} fs-6">
+                                <span class="badge {{ $appointment->providerType?->is_vip == 1 ? 'bg-warning' : 'bg-secondary' }} fs-6">
                                     {{ $appointment->is_vip_label }}
                                 </span>
                             </p>
@@ -301,8 +266,6 @@ document.addEventListener('DOMContentLoaded', function() {
     // Show confirmation for status changes
     const appointmentStatusSelect = document.querySelector('select[name="appointment_status"]');
     const paymentStatusSelect = document.querySelector('select[name="payment_status"]');
-    const newProviderSelect = document.getElementById('newProviderSelect');
-    const assignProviderBtn = document.getElementById('assignProviderBtn');
     
     if (appointmentStatusSelect) {
         appointmentStatusSelect.addEventListener('change', function() {
@@ -324,23 +287,6 @@ document.addEventListener('DOMContentLoaded', function() {
         });
     }
 
-    // Enable/disable assign provider button
-    if (newProviderSelect && assignProviderBtn) {
-        newProviderSelect.addEventListener('change', function() {
-            if (this.value && this.value != '{{ $appointment->provider_type_id }}') {
-                assignProviderBtn.disabled = false;
-            } else {
-                assignProviderBtn.disabled = true;
-            }
-        });
-
-        // Confirm provider assignment
-        document.getElementById('assignProviderForm').addEventListener('submit', function(e) {
-            if (!confirm('{{ __("messages.assign_provider_confirmation") }}')) {
-                e.preventDefault();
-            }
-        });
-    }
 });
 </script>
 @endsection
