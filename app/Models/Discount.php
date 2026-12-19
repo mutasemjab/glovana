@@ -40,10 +40,10 @@ class Discount extends Model
      */
     public function isCurrentlyActive()
     {
-        $now = Carbon::now()->toDateString();
-        return $this->is_active && 
-               $this->start_date <= $now && 
-               $this->end_date >= $now;
+        $today = Carbon::today();
+        return $this->is_active
+            && $this->start_date->copy()->startOfDay()->lte($today)
+            && $this->end_date->copy()->startOfDay()->gte($today);
     }
 
     /**
