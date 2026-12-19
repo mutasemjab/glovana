@@ -21,7 +21,7 @@ class ProviderController extends Controller
         try {
             $query = Provider::with([
                 'providerTypes' => function ($query) {
-                    $query->where('activate', 1)
+                    $query->withListingStatus()->where('activate', 1)
 
                         ->with([
                             'type',
@@ -237,7 +237,7 @@ class ProviderController extends Controller
                         ->whereHas('activeVipSubscription'); // ✅ VIP logic
                 })
                 ->with(['providerTypes' => function ($q) {
-                    $q->where('activate', 1)
+                    $q->withListingStatus()->where('activate', 1)
                         ->whereHas('activeVipSubscription')
                         ->with([
                             'type',
@@ -302,7 +302,7 @@ class ProviderController extends Controller
                 })
                 ->with([
                     'providerTypes' => function ($query) {
-                        $query->where('activate', 1)
+                        $query->withListingStatus()->where('activate', 1)
                             ->whereHas('type', function ($t) {
                                 $t->where('booking_type', 'service');
                             })
@@ -352,6 +352,8 @@ class ProviderController extends Controller
     {
         $data = [
             'id' => $providerType->id,
+            'provider_id' => $providerType->provider_id,
+            'available_for_instant_booking' => (bool) $providerType->instant_available,
             'name' => $providerType->name,
             'description' => $providerType->description,
             'address' => $providerType->address,
@@ -360,7 +362,7 @@ class ProviderController extends Controller
             'number_of_work' => $providerType->number_of_work,
             'phone_number_of_provider_type' => $providerType->phone_number_of_provider_type,
             'status' => $providerType->status,
-            'is_vip' => $providerType->activeVipSubscription()->exists(),
+            'is_vip' => (bool) $providerType->active_vip_subscription_exists,
             'is_favourite' => $providerType->is_favourite,
             'type' => [
                 'id' => $providerType->type->id,
@@ -388,8 +390,9 @@ class ProviderController extends Controller
         ];
 
         // ✅ Get active discount for this provider type
-        $activeDiscount = $providerType->discounts->first(function ($discount) {
-            return $discount->isCurrentlyActive();
+        $activeDiscount = $providerType->discounts->first(function ($discount) use ($providerType) {
+            return $discount->discount_type === $providerType->type->booking_type
+                && $discount->isCurrentlyActive();
         });
 
         // Add pricing information based on booking type
@@ -432,6 +435,7 @@ class ProviderController extends Controller
             // ✅ Apply service discounts if exist
             $data['provider_services'] = $providerType->providerServices
                 ->where('is_active', 1)
+                ->values()
                 ->map(function ($providerService) use ($activeDiscount) {
                     $originalPrice = $providerService->price;
                     $discountedPrice = $originalPrice;
@@ -542,7 +546,7 @@ class ProviderController extends Controller
             })
                 ->with([
                     'providerTypes' => function ($query) use ($typeId, $isInstantBooking) {
-                        $query->where('type_id', $typeId)
+                        $query->withListingStatus()->where('type_id', $typeId)
                             ->where('activate', 1);
 
                         // Apply instant booking filter if needed
@@ -624,7 +628,7 @@ class ProviderController extends Controller
             // Load provider with all needed relations
             $provider = Provider::with([
                 'providerTypes' => function ($query) {
-                    $query->where('activate', 1)
+                    $query->withListingStatus()->where('activate', 1)
                         ->with([
                             'type',
                             'discounts' => function ($query) {
@@ -700,7 +704,7 @@ class ProviderController extends Controller
                     ->where('id', '!=', $providerId)
                     ->with([
                         'providerTypes' => function ($query) {
-                            $query->where('activate', 1)
+                            $query->withListingStatus()->where('activate', 1)
                                 ->with([
                                     'type',
                                     'images',

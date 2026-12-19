@@ -37,6 +37,11 @@ Route::middleware('auth:api')->get('/user', function (Request $request) {
     return $request->user();
 });
 
+Route::post('v1/user/fcm-token', [\App\Http\Controllers\Api\v1\FcmTokenController::class, 'update'])
+    ->middleware('auth:user-api');
+Route::post('v1/provider/fcm-token', [\App\Http\Controllers\Api\v1\FcmTokenController::class, 'update'])
+    ->middleware('auth:provider-api');
+
 //Route unAuth
 Route::group(['prefix' => 'v1/user'], function () {
 
@@ -63,6 +68,7 @@ Route::group(['prefix' => 'v1/user'], function () {
 
     // Auth Route
     Route::group(['middleware' => ['auth:user-api']], function () {
+        Route::post('/change-password', [ForgotPasswordController::class, 'changePassword'])->middleware('throttle:6,1');
 
 
         // هدول كانو برة الauth بس دخلتهم جوا عشان favourite
@@ -165,6 +171,7 @@ Route::group(['prefix' => 'v1/provider'], function () {
 
     // Auth Route
     Route::group(['middleware' => ['auth:provider-api', 'check.provider.activation']], function () {
+        Route::post('/change-password', [ForgotPasswordProviderController::class, 'changePassword'])->middleware('throttle:6,1');
 
         Route::get('/active', [AuthProviderController::class, 'active']);
         Route::post('/updateStatus/{id}', [AuthProviderController::class, 'updateStatusOnOff']);
@@ -182,6 +189,8 @@ Route::group(['prefix' => 'v1/provider'], function () {
 
         //Notification
         Route::get('/notifications', [AuthProviderController::class, 'notifications']);
+        Route::get('/notifications/unread-count', [AuthProviderController::class, 'unreadNotificationCount']);
+        Route::post('/notifications/read', [AuthProviderController::class, 'readNotifications']);
         Route::post('/notifications', [AuthProviderController::class, 'sendMessageFromProvider']);
 
         Route::get('/ratings', [RatingProviderController::class, 'index']);

@@ -27,6 +27,7 @@ class CheckProviderActivation
         'delete_account',
         'notifications',
         'complete-profile',
+        'change-password',
         'types',  // This allows /types/{providerTypeId}
     ];
 

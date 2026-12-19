@@ -49,6 +49,8 @@
                         <div class="form-group">
                             <label for="balance">{{ __('messages.Balance') }}</label>
                             <input type="number" step="0.01" class="form-control" id="balance" name="balance" value="{{ old('balance', 0) }}">
+                            <label for="balance_note">{{ __('Note (optional)') }}</label>
+                            <input class="form-control" id="balance_note" name="balance_note" maxlength="255" value="{{ old('balance_note') }}">
                         </div>
                         
                         <div class="form-group">

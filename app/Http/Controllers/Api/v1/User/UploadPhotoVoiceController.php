@@ -24,12 +24,11 @@ class UploadPhotoVoiceController extends Controller
         // Associate the upload with the authenticated user
         $uploadPhoto->user_id = auth()->user()->id;
         
-        // Handle photo upload
         if ($request->hasFile('photo')) {
-            $photo_path = uploadImage('assets/admin/uploads', $request->file('photo'));
-            $uploadPhoto->photo = $photo_path;
+            return response()->json(['message' => 'Chat photos are disabled'], 422);
         }
-    
+        $request->validate(['voice' => 'required|file|mimetypes:audio/*,video/mp4,application/ogg']);
+
         // Handle voice upload
         if ($request->hasFile('voice')) {
             $voice_path = uploadImage('assets/admin/uploads', $request->file('voice'));

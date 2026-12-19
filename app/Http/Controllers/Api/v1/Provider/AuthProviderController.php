@@ -520,8 +520,8 @@ class AuthProviderController extends Controller
             'lng' => 'sometimes|numeric|between:-180,180',
             'number_of_work' => 'sometimes|numeric',
             'phone_number_of_provider_type' => 'sometimes',
-            'practice_license' => 'sometimes',
-            'identity_photo' => 'sometimes',
+            'practice_license' => 'prohibited',
+            'identity_photo' => 'prohibited',
             'address' => 'nullable|string',
             'is_vip' => 'sometimes|in:1,2',
             'status' => 'sometimes|in:1,2',
@@ -611,17 +611,6 @@ class AuthProviderController extends Controller
             }
 
             $providerType->update($updateData);
-
-            // Handle new file uploads for practice_license and identity_photo
-            if ($request->hasFile('practice_license')) {
-                $practiceLicensePath = uploadImage('assets/admin/uploads', $request->file('practice_license'));
-                $providerType->update(['practice_license' => $practiceLicensePath]);
-            }
-
-            if ($request->hasFile('identity_photo')) {
-                $identityPhotoPath = uploadImage('assets/admin/uploads', $request->file('identity_photo'));
-                $providerType->update(['identity_photo' => $identityPhotoPath]);
-            }
 
             // Update services based on booking type
             if ($providerType->type->booking_type === 'hourly') {
@@ -921,20 +910,36 @@ class AuthProviderController extends Controller
         }
     }
 
+    private function visibleNotifications($provider)
+    {
+        return Notification::where(fn ($query) => $query->whereIn('type', [0, 2])
+            ->orWhere('provider_id', $provider->id));
+    }
+
     public function notifications()
     {
+        $items = $this->visibleNotifications(auth()->user())->orderByDesc('id')->get();
+        return $this->success_response('Notifications retrieved successfully', $items);
+    }
+
+    public function unreadNotificationCount()
+    {
         $provider = auth()->user();
+        $count = $this->visibleNotifications($provider)->where('id', '>', $provider->last_read_notification_id)->count();
+        return $this->success_response('Unread notifications', ['count' => $count]);
+    }
 
-        $notifications = Notification::query()
-            ->where(function ($query) use ($provider) {
-                $query->where('type', 0)
-                    ->orWhere('type', 2)
-                    ->orWhere('provider_id', $provider->id);
-            })
-            ->orderBy('id', 'DESC')
-            ->get();
-
-        return $this->success_response('Notifications retrieved successfully', $notifications);
+    public function readNotifications(Request $request)
+    {
+        $request->validate(['through_id' => 'required|integer|min:1']);
+        $provider = auth()->user();
+        $id = (int) $request->through_id;
+        if (!$this->visibleNotifications($provider)->whereKey($id)->exists()) {
+            return $this->error_response('Notification not found', []);
+        }
+        $provider->newQuery()->whereKey($provider->id)->where('last_read_notification_id', '<', $id)
+            ->update(['last_read_notification_id' => $id]);
+        return $this->success_response('Notifications marked as read', []);
     }
 
     /**
@@ -965,11 +970,9 @@ class AuthProviderController extends Controller
                 ]
             );
 
-            if ($response) {
-                return $this->success_response('Notification sent successfully to the user', []);
-            } else {
-                return $this->error_response('Notification was not sent to the user', []);
-            }
+            // The notification is stored even when device delivery is unavailable.
+            return $this->success_response('Notification saved', ['push_sent' => $response]);
+
         } catch (\Exception $e) {
             \Log::error('FCM Error: ' . $e->getMessage());
             return $this->error_response('An error occurred', ['error' => $e->getMessage()]);

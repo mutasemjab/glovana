@@ -155,13 +155,18 @@ class AuthController extends Controller
     {
         $userType = $request->user_type ?? 'user';
 
+        $draft = $userType === 'provider' ? auth('provider-api')->user() : null;
+        if ($draft && ($draft->activate != 3 || $draft->providerTypes()->exists())) {
+            $draft = null;
+        }
+
         // Different validation rules based on user type
         if ($userType == 'provider') {
             $validator = Validator::make($request->all(), [
                 'name_of_manager' => 'required|string|max:255',
-                'phone' => 'required|string|unique:providers',
+                'phone' => 'required|string|unique:providers,phone,' . ($draft?->id ?? 'NULL'),
                 'password' => 'required',
-                'email' => 'nullable|email|unique:providers',
+                'email' => 'nullable|email|unique:providers,email,' . ($draft?->id ?? 'NULL'),
                 'fcm_token' => 'nullable|string',
                 'photo_of_manager' => 'nullable|image|mimes:jpeg,png,jpg|max:4048',
             ]);
@@ -211,7 +216,17 @@ class AuthController extends Controller
             }
 
             // Create provider
-            $user = \App\Models\Provider::create($userData);
+            if ($draft) {
+                unset($userData['balance'], $userData['activate']);
+                $user = \Illuminate\Support\Facades\DB::transaction(function () use ($draft, $userData) {
+                    $provider = \App\Models\Provider::lockForUpdate()->findOrFail($draft->id);
+                    abort_if($provider->activate != 3 || $provider->providerTypes()->exists(), 409);
+                    $provider->update($userData);
+                    return $provider;
+                });
+            } else {
+                $user = \App\Models\Provider::create($userData);
+            }
         } else {
             $userData['name'] = $request->name;
             $userData['referral_code'] = $this->generateReferralCode();
@@ -532,12 +547,9 @@ class AuthController extends Controller
                 ]
             );
 
-            if ($response) {
-                return $this->success_response('Notification sent successfully to the provider',[]);
-            } else {
-                return $this->error_response('Notification was not sent to the provider',[]);
-            }
-            
+            // The notification is stored even when device delivery is unavailable.
+            return $this->success_response('Notification saved', ['push_sent' => $response]);
+
         } catch (\Exception $e) {
             \Log::error('FCM Error: ' . $e->getMessage());
             return $this->error_response('An error occurred', ['error' => $e->getMessage()]);

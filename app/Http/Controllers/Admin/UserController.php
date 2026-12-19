@@ -17,6 +17,21 @@ use Illuminate\Support\Facades\Hash;
 class UserController extends Controller
 {
     
+    private function recordBalanceChange(User $user, $before, ?string $note): void
+    {
+        $delta = round($user->balance - $before, 2);
+        if ($delta == 0) {
+            return;
+        }
+        WalletTransaction::create([
+            'user_id' => $user->id,
+            'admin_id' => auth('admin')->id() ?? auth()->id(),
+            'amount' => abs($delta),
+            'type_of_transaction' => $delta > 0 ? 1 : 2,
+            'note' => $note,
+        ]);
+    }
+
     public function index()
     {
         // Get users with pagination (15 users per page)
@@ -42,6 +57,7 @@ class UserController extends Controller
             'photo' => 'nullable|image|mimes:jpeg,png,jpg|max:2048',
             'fcm_token' => 'nullable|string',
             'balance' => 'nullable|numeric',
+            'balance_note' => 'nullable|string|max:255',
             'activate' => 'nullable|in:1,2',
             'user_id' => 'nullable|exists:users,id',
         ]);
@@ -53,7 +69,7 @@ class UserController extends Controller
                 ->withInput();
         }
 
-        $userData = $request->except('photo');
+        $userData = $request->only(['name', 'phone', 'email', 'fcm_token', 'balance', 'activate', 'user_id', 'referral_code']);
         
         // Generate a referral code if not provided
         if (!isset($userData['referral_code'])) {
@@ -68,7 +84,10 @@ class UserController extends Controller
 
         $userData['password'] = Hash::make($request->password);
 
-        User::create($userData);
+        DB::transaction(function () use ($userData, $request) {
+            $user = User::create($userData);
+            $this->recordBalanceChange($user, 0, $request->input('balance_note'));
+        });
 
         return redirect()
             ->route('users.index')
@@ -120,6 +139,7 @@ class UserController extends Controller
             'photo' => 'nullable|image|mimes:jpeg,png,jpg|max:2048',
             'fcm_token' => 'nullable|string',
             'balance' => 'nullable|numeric',
+            'balance_note' => 'nullable|string|max:255',
             'activate' => 'nullable|in:1,2',
             'user_id' => 'nullable|exists:users,id',
         ]);
@@ -131,7 +151,7 @@ class UserController extends Controller
                 ->withInput();
         }
 
-        $userData = $request->except('photo');
+        $userData = $request->only(['name', 'phone', 'email', 'fcm_token', 'balance', 'activate', 'user_id', 'referral_code']);
         $oldActivate = $user->activate;
 
         // Handle photo upload
@@ -140,11 +160,24 @@ class UserController extends Controller
                 $userData['photo'] = $the_file_path;
         }
         
-        if ($request->has('password')) {
+        if ($request->filled('password')) {
               $userData['password'] = Hash::make($request->password);
         }
     
-        $user->update($userData);
+        DB::transaction(function () use ($user, $userData, $request) {
+            $locked = User::lockForUpdate()->findOrFail($user->id);
+            $before = $locked->balance;
+            if ($request->has('original_balance') && (float) $request->original_balance !== (float) $before) {
+                if ((float) $request->balance !== (float) $request->original_balance) {
+                    throw \Illuminate\Validation\ValidationException::withMessages([
+                        'balance' => 'The balance changed. Reload the user before editing it.',
+                    ]);
+                }
+                unset($userData['balance']);
+            }
+            $locked->update($userData);
+            $this->recordBalanceChange($locked, $before, $request->input('balance_note'));
+        });
 
         if ($request->has('activate') && (int) $oldActivate !== (int) $user->activate) {
             $this->notifyUserAccountStatusChange($user);
@@ -180,7 +213,7 @@ class UserController extends Controller
         DB::beginTransaction();
         
         try {
-            $user = User::findOrFail($request->user_id);
+            $user = User::lockForUpdate()->findOrFail($request->user_id);
             $amount = $request->amount;
             $transactionType = $request->type_of_transaction;
             

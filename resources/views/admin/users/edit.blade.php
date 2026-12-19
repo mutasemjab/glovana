@@ -51,8 +51,11 @@
                     <div class="col-md-6">
                         <!-- Additional Information -->
                         <div class="form-group">
+                            <input type="hidden" name="original_balance" value="{{ $user->balance }}">
                             <label for="balance">{{ __('messages.Balance') }}</label>
                             <input type="number" step="0.01" class="form-control" id="balance" name="balance" value="{{ old('balance', $user->balance) }}">
+                            <label for="balance_note">{{ __('Note (optional)') }}</label>
+                            <input class="form-control" id="balance_note" name="balance_note" maxlength="255" value="{{ old('balance_note') }}">
                         </div>
                         
                         <div class="form-group">

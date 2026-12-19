@@ -18,6 +18,21 @@ class ForgotPasswordController extends Controller
     use Responses;
 
     // 1) Check phone exists
+    public function changePassword(Request $request)
+    {
+        $data = $request->validate([
+            'current_password' => 'required|string',
+            'password' => 'required|string|min:6|different:current_password',
+        ]);
+        $account = $request->user();
+        if (!Hash::check($data['current_password'], $account->password)) {
+            return $this->error_response('Incorrect current password', []);
+        }
+        $account->password = Hash::make($data['password']);
+        $account->save();
+        return $this->success_response('Password updated', []);
+    }
+
     public function checkPhone(Request $request)
     {
         $validator = Validator::make($request->all(), [
